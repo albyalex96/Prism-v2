@@ -1,0 +1,22 @@
+# Prism v2
+
+[Prism](https://github.com/Yigder/Prism) con due modifiche, ricompilato da solo a ogni aggiornamento dell'originale.
+
+**[Scarica l'ultimo APK](../../releases/latest)**: si installa accanto a Prism ufficiale, con il nome "Prism AB".
+
+## Le modifiche
+
+- **Loop A-B**: un pulsante nell'ultima riga del player. Primo tocco: punto A. Secondo: punto B, e parte il loop. Terzo: spento. Tenendo premuto si regolano i due punti al decimo di secondo.
+- **Barra nel centro di controllo (Xiaomi, Redmi, POCO)**: non deve più sparire quando la si tocca.
+
+## Come funziona
+
+`patches/` contiene la modifica, `.github/workflows/build.yml` fa il resto: ogni giorno guarda se Prism è cambiato, applica la patch, compila e pubblica l'APK. Si può avviare anche a mano da **Actions → Build Prism → Run workflow**.
+
+Se un giorno la patch non combacia più con il codice nuovo, la build fallisce e resta disponibile l'ultimo APK buono.
+
+Per firmare sempre con la stessa chiave servono i segreti `SIGNING_KEYSTORE` (PKCS12 in base64) e `SIGNING_PASSWORD`.
+
+## Licenza
+
+GPL-3.0-or-later, come Prism. Non è un progetto ufficiale di Prism.

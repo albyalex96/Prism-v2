@@ -1,0 +1,476 @@
+diff --git a/app/src/main/java/com/prism/music/playback/AbLoop.kt b/app/src/main/java/com/prism/music/playback/AbLoop.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..d428fac647fc2bd158b55bf68df4d8748ac03486
+--- /dev/null
++++ b/app/src/main/java/com/prism/music/playback/AbLoop.kt
+@@ -0,0 +1,174 @@
++package com.prism.music.playback
++
++import androidx.media3.common.MediaItem
++import androidx.media3.common.Player
++import androidx.media3.common.Timeline
++import androidx.media3.exoplayer.ExoPlayer
++import androidx.media3.exoplayer.PlayerMessage
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++
++/**
++ * The A/B loop's two places in a song ([bMs] null: only A is set so far). They belong to one song as it plays now: its
++ * music video ([videoId]) has a timeline of its own.
++ */
++data class AbPoints(val songId: String, val videoId: String?, val aMs: Long, val bMs: Long? = null) {
++
++    /** With the second point at [atMs] (either side of A); null when the two are too near each other to loop. */
++    fun closedAt(atMs: Long, durationMs: Long): AbPoints? {
++        val end = lastPlace(durationMs)
++        val from = minOf(aMs, atMs).coerceIn(0L, end)
++        val to = maxOf(aMs, atMs).coerceIn(0L, end)
++        return if (to - from < SHORTEST_MS) null else copy(aMs = from, bMs = to)
++    }
++
++    /** With A at [ms], kept before B. */
++    fun withA(ms: Long, durationMs: Long): AbPoints =
++        copy(aMs = ms.coerceIn(0L, ((bMs ?: lastPlace(durationMs)) - SHORTEST_MS).coerceAtLeast(0L)))
++
++    /** With B at [ms], kept after A and before the song's end. */
++    fun withB(ms: Long, durationMs: Long): AbPoints {
++        val first = aMs + SHORTEST_MS
++        return copy(bMs = ms.coerceIn(first, lastPlace(durationMs).coerceAtLeast(first)))
++    }
++
++    companion object {
++        const val SHORTEST_MS = 500L
++
++        /** B stays this far from the song's end, so the jump back always comes before the next song. */
++        const val END_ROOM_MS = 600L
++
++        private fun lastPlace(durationMs: Long) = if (durationMs > 0) (durationMs - END_ROOM_MS).coerceAtLeast(0L) else Long.MAX_VALUE / 2
++    }
++}
++
++/**
++ * The A/B loop: plays the part between two places of the song over and over, until it's turned off or another song plays.
++ * ExoPlayer itself says when the playhead reaches B (a [PlayerMessage] at that place), so it also works with the screen
++ * off and at any speed. Main thread only, as the player is.
++ */
++@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
++object AbLoop : Player.Listener {
++    private val _points = MutableStateFlow<AbPoints?>(null)
++    val points: StateFlow<AbPoints?> = _points
++
++    /** Both points are set: the song doesn't reach its end, so nothing is blended out of it ([MixEngine]). */
++    val active: Boolean get() = _points.value?.bMs != null
++
++    private var player: ExoPlayer? = null
++    private var allowed: () -> Boolean = { true }
++    private var changed: () -> Unit = {}
++    private var atB: PlayerMessage? = null
++
++    /** [allowed]: not while casting or in a Listen together session. [changed]: the loop went on or off. */
++    fun attach(p: ExoPlayer, allowed: () -> Boolean, changed: () -> Unit) {
++        detach()
++        player = p
++        this.allowed = allowed
++        this.changed = changed
++        p.addListener(this)
++    }
++
++    fun detach() {
++        clear()
++        player?.removeListener(this)
++        player = null
++        allowed = { true }
++        changed = {}
++    }
++
++    enum class Tap { A_SET, LOOPING, OFF, TOO_CLOSE, UNAVAILABLE }
++
++    /** The button: A here → B here (and back to A) → off. */
++    fun tap(): Tap {
++        val p = player ?: return Tap.UNAVAILABLE
++        val item = p.currentMediaItem ?: return Tap.UNAVAILABLE
++        val now = _points.value?.takeIf { it.isFor(item) }
++        if (now?.bMs != null) { clear(); return Tap.OFF }
++        if (!allowed()) { clear(); return Tap.UNAVAILABLE }
++        if (now == null) {
++            set(AbPoints(item.mediaId, item.videoModeId, p.currentPosition.coerceAtLeast(0L)))
++            return Tap.A_SET
++        }
++        val closed = now.closedAt(p.currentPosition, p.duration) ?: return Tap.TOO_CLOSE
++        set(closed)
++        p.seekTo(closed.aMs)
++        return Tap.LOOPING
++    }
++
++    /** Fine-tuning: A at [ms] (null: where the song is now), then heard from there. */
++    fun moveA(ms: Long?) = tune { p, now ->
++        now.withA(ms ?: p.currentPosition, p.duration).also { set(it); p.seekTo(it.aMs) }
++    }
++
++    /** Fine-tuning: B at [ms] (null: where the song is now), then heard from just before it. */
++    fun moveB(ms: Long?) = tune { p, now ->
++        now.withB(ms ?: p.currentPosition, p.duration).also { set(it); p.seekTo(maxOf(it.aMs, (it.bMs ?: 0L) - LEAD_IN_MS)) }
++    }
++
++    private inline fun tune(change: (ExoPlayer, AbPoints) -> Unit) {
++        val p = player ?: return
++        val now = _points.value ?: return
++        if (now.bMs != null && now.isFor(p.currentMediaItem)) change(p, now)
++    }
++
++    fun clear() {
++        if (_points.value == null && atB == null) return
++        set(null)
++    }
++
++    private fun set(to: AbPoints?) {
++        val was = active
++        _points.value = to
++        arm()
++        if (was != active) changed()
++    }
++
++    /** Asks the player to say when it reaches B, each time it does. */
++    private fun arm() {
++        atB?.cancel()
++        atB = null
++        val p = player ?: return
++        val b = _points.value?.bMs ?: return
++        atB = p.createMessage { _, _ -> back() }
++            .setLooper(p.applicationLooper)
++            .setPosition(p.currentMediaItemIndex, b)
++            .setDeleteAfterDelivery(false)
++            .send()
++    }
++
++    /** At B, or past it: to A again. */
++    private fun back() {
++        val p = player ?: return
++        val now = _points.value ?: return
++        // A little room: the message may come a few ms ahead of the place the player gives.
++        if (now.bMs == null || p.currentPosition < now.bMs - 100) return
++        if (!allowed() || !now.isFor(p.currentMediaItem)) { clear(); return }
++        p.seekTo(now.aMs)
++    }
++
++    private fun AbPoints.isFor(item: MediaItem?) = item != null && item.mediaId == songId && item.videoModeId == videoId
++
++    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
++        // The same song starting over (repeat one) or its item swapped in place keeps the loop, any other change ends it.
++        val stays = reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT || reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED
++        if (!stays || _points.value?.isFor(mediaItem) == false) clear()
++    }
++
++    override fun onTimelineChanged(timeline: Timeline, reason: Int) {
++        // The queue changed around the song: its place in it may have too.
++        if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED && active) arm()
++    }
++
++    override fun onPlaybackStateChanged(playbackState: Int) {
++        // Made ready again (after a network error, say).
++        if (playbackState == Player.STATE_READY && active) { arm(); back() }
++    }
++
++    override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
++        // Sought past B: into the loop again. (Before A is fine: it plays on into the loop.)
++        if (reason == Player.DISCONTINUITY_REASON_SEEK && active) back()
++    }
++
++    private const val LEAD_IN_MS = 2_000L
++}
+diff --git a/app/src/main/java/com/prism/music/playback/Mix.kt b/app/src/main/java/com/prism/music/playback/Mix.kt
+index 0194888826cf60345ff280f0fd0677b95c46fd25..c1494eb3cf102a960a36b27ce4638b444e84a630 100644
+--- a/app/src/main/java/com/prism/music/playback/Mix.kt
++++ b/app/src/main/java/com/prism/music/playback/Mix.kt
+@@ -345,7 +345,7 @@ class MixEngine(
+      * #864: the sleep timer's "End of song" is on (the main player pauses where the song playing ends). No blend, cut or
+      * move out of this song meanwhile: the hand-over left it before its end, so the pause never came and the music went on.
+      */
+-    private val endsHere: Boolean get() = main.pauseAtEndOfMediaItems
++    private val endsHere: Boolean get() = main.pauseAtEndOfMediaItems || AbLoop.active
+ 
+     /** One step; returns how long to wait before the next. */
+     private fun tick(): Long {
+diff --git a/app/src/main/java/com/prism/music/playback/PlaybackService.kt b/app/src/main/java/com/prism/music/playback/PlaybackService.kt
+index 98cca8d8a2a390c7fd7b46109717853103eae4ec..60710e23a646b86f046d65cabbd41e4e12d4ba8b 100644
+--- a/app/src/main/java/com/prism/music/playback/PlaybackService.kt
++++ b/app/src/main/java/com/prism/music/playback/PlaybackService.kt
+@@ -3415,7 +3415,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+             CommandButton.Builder(CommandButton.ICON_NEXT).setDisplayName(tr(R.string.widget_next))
+                 .setPlayerCommand(Player.COMMAND_SEEK_TO_NEXT).setSlots(CommandButton.SLOT_FORWARD).build(),
+         ) else emptyList()) + custom
+-        session.setMediaButtonPreferences(buttons)
++        XiaomiSeekBar.setButtons(session, buttons, ownSkips = watchPaired)
+         pushWidgets()
+     }
+ 
+diff --git a/app/src/main/java/com/prism/music/playback/PlayerConnection.kt b/app/src/main/java/com/prism/music/playback/PlayerConnection.kt
+index bdad0a0eb77f424e81c2b27504671dc801d7581b..285d5917492737a5bb6ea9f0289ef10d608bb932 100644
+--- a/app/src/main/java/com/prism/music/playback/PlayerConnection.kt
++++ b/app/src/main/java/com/prism/music/playback/PlayerConnection.kt
+@@ -442,6 +442,7 @@ class PlayerConnection(private val context: Context, private val c: AppContainer
+         // The new player goes by the output picked in the device sheet too, or it plays elsewhere than the sheet says.
+         _output.value?.let { s.player.setPreferredAudioDevice(it) }
+         s.player.addListener(this)
++        AbLoop.attach(s.player, allowed = { !c.castingNow && !c.together.playsAlong }) { s.songEndChanged() }
+         refresh()
+         // #610: the hand-over's end (the next song playing, or the blend over) is the engine's to say, not a player event.
+         carryJob?.cancel()
+@@ -462,6 +463,7 @@ class PlayerConnection(private val context: Context, private val c: AppContainer
+     private var carryJob: kotlinx.coroutines.Job? = null
+ 
+     internal fun detach() {
++        AbLoop.detach()
+         carryJob?.cancel()
+         carryJob = null
+         service?.player?.removeListener(this)
+diff --git a/app/src/main/java/com/prism/music/playback/XiaomiSeekBar.kt b/app/src/main/java/com/prism/music/playback/XiaomiSeekBar.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..b834b7fd55a2c5db3812e78ace86e80e13930b97
+--- /dev/null
++++ b/app/src/main/java/com/prism/music/playback/XiaomiSeekBar.kt
+@@ -0,0 +1,25 @@
++package com.prism.music.playback
++
++import android.os.Build
++import androidx.media3.session.CommandButton
++import androidx.media3.session.MediaSession
++
++/**
++ * HyperOS / MIUI: the control center's progress bar went away (its times lying over each other) as soon as a finger
++ * touched it. Media3's media button preferences reserve the previous / next places in the session's extras
++ * (android.media.playback.ALWAYS_RESERVE_SPACE_FOR.…). Android hides those two buttons while the bar is dragged, and a
++ * reserved one is hidden another way (INVISIBLE, not GONE), which these phones' layout doesn't take. Media3 leaves the
++ * places free on some makers' phones for its own seek bar workaround, but Xiaomi isn't among them (1.11.1).
++ *
++ * As a custom layout the same buttons reserve nothing: previous and next come from the player's own actions.
++ */
++internal object XiaomiSeekBar {
++    private val here = listOf(Build.MANUFACTURER, Build.BRAND).any { it.orEmpty().lowercase() in setOf("xiaomi", "redmi", "poco") }
++
++    /** [ownSkips]: previous / next are among [buttons] with places of their own (for a watch), so nothing is reserved. */
++    @Suppress("DEPRECATION")
++    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
++    fun setButtons(session: MediaSession, buttons: List<CommandButton>, ownSkips: Boolean) {
++        if (here && !ownSkips) session.setCustomLayout(buttons) else session.setMediaButtonPreferences(buttons)
++    }
++}
+diff --git a/app/src/main/java/com/prism/music/ui/player/AbLoopControls.kt b/app/src/main/java/com/prism/music/ui/player/AbLoopControls.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b9737a42b39ffb91f6b44d14cc554a520d28641
+--- /dev/null
++++ b/app/src/main/java/com/prism/music/ui/player/AbLoopControls.kt
+@@ -0,0 +1,179 @@
++package com.prism.music.ui.player
++
++import android.widget.Toast
++import androidx.compose.foundation.ExperimentalFoundationApi
++import androidx.compose.foundation.background
++import androidx.compose.foundation.combinedClickable
++import androidx.compose.foundation.interaction.MutableInteractionSource
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.PaddingValues
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.shape.CircleShape
++import androidx.compose.material3.AlertDialog
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.collectAsState
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.clip
++import androidx.compose.ui.draw.drawWithContent
++import androidx.compose.ui.geometry.CornerRadius
++import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.geometry.Size
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.StrokeCap
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.platform.testTag
++import androidx.compose.ui.semantics.contentDescription
++import androidx.compose.ui.semantics.selected
++import androidx.compose.ui.semantics.semantics
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.unit.Dp
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import com.prism.music.R
++import com.prism.music.Strings
++import com.prism.music.playback.AbLoop
++import com.prism.music.tr
++import com.prism.music.ui.components.PrismTextButton
++import com.prism.music.ui.theme.rememberHaptics
++
++/** The loop's own words, kept here (not in strings.xml) so this change stays apart from Prism's files. */
++private fun say(en: String, it: String) =
++    if (runCatching { Strings.resources?.configuration?.locales?.get(0)?.language }.getOrNull() == "it") it else en
++
++/** How wide each of the bottom row's buttons is, with the A/B one beside the [chosen] ones. */
++internal fun abRowGlyphWidth(chosen: Int, pill: Boolean): Dp = when {
++    chosen >= 6 -> if (pill) 38.dp else 42.dp
++    chosen == 5 -> 46.dp
++    chosen == 4 -> 50.dp
++    else -> 56.dp
++}
++
++/**
++ * The bottom row's A/B button. A tap sets A, the next sets B and starts the loop, the third turns it off. Held, it opens
++ * the two points for fine-tuning.
++ */
++@OptIn(ExperimentalFoundationApi::class)
++@Composable
++internal fun AbLoopButton(width: Dp, enabled: Boolean) {
++    val context = LocalContext.current
++    val haptics = rememberHaptics()
++    val points by AbLoop.points.collectAsState()
++    var tuning by remember { mutableStateOf(false) }
++    val on = points != null
++    val looping = points?.bMs != null
++    fun toast(text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
++    val description = when {
++        looping -> say("A-B loop on, tap to turn it off", "Loop A-B attivo, tocca per disattivarlo")
++        on -> say("Set point B", "Imposta il punto B")
++        else -> say("A-B loop: set point A", "Loop A-B: imposta il punto A")
++    }
++    Box(
++        Modifier.size(width = width, height = 44.dp).clip(CircleShape)
++            .background(if (on) Color.White.copy(alpha = 0.16f) else Color.Transparent)
++            .testTag("abLoopButton")
++            .semantics { selected = on; contentDescription = description }
++            .combinedClickable(
++                interactionSource = remember { MutableInteractionSource() },
++                indication = null,
++                enabled = enabled,
++                onLongClick = {
++                    haptics.click()
++                    if (looping) tuning = true
++                    else toast(say("Tap for A, tap again for B. Then hold to fine-tune.", "Tocca per A, tocca ancora per B. Poi tieni premuto per regolare."))
++                },
++                onClick = {
++                    haptics.tick()
++                    when (AbLoop.tap()) {
++                        AbLoop.Tap.A_SET -> toast(say("A set. Tap again at point B.", "A impostato. Tocca di nuovo al punto B."))
++                        AbLoop.Tap.TOO_CLOSE -> toast(say("B is too close to A.", "B è troppo vicino ad A."))
++                        AbLoop.Tap.UNAVAILABLE -> toast(say("The A-B loop only works on this phone's own playback.", "Il loop A-B funziona solo con la riproduzione su questo telefono."))
++                        else -> {}
++                    }
++                },
++            ),
++        contentAlignment = Alignment.Center,
++    ) {
++        Text(
++            if (on && !looping) "A-…" else "A-B",
++            color = Color.White.copy(alpha = when { !enabled -> 0.25f; on -> 1f; else -> 0.7f }),
++            fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false,
++        )
++        // The row's mark under a button that's on.
++        if (on) Box(
++            Modifier.align(Alignment.BottomCenter).padding(bottom = 3.dp).size(width = 14.dp, height = 2.dp)
++                .clip(CircleShape).background(com.prism.music.ui.theme.PrismTokens.spectrum),
++        )
++    }
++    if (tuning && looping) AbLoopDialog { tuning = false }
++}
++
++/** The part being looped, over the progress bar: a light band between A and B, or A's line alone. */
++@Composable
++internal fun Modifier.abLoopBand(songId: String?, durationMs: Long): Modifier {
++    val points by AbLoop.points.collectAsState()
++    val now = points?.takeIf { it.songId == songId && durationMs > 1 } ?: return this
++    return drawWithContent {
++        drawContent()
++        val inset = 5.dp.toPx()
++        val line = 2.dp.toPx()
++        fun x(ms: Long) = size.width * (ms.toFloat() / durationMs).coerceIn(0f, 1f)
++        val a = x(now.aMs)
++        val b = now.bMs?.let { x(it) }
++        if (b != null) drawRoundRect(
++            Color.White.copy(alpha = 0.18f), Offset(a, inset), Size((b - a).coerceAtLeast(line), size.height - 2 * inset), CornerRadius(4.dp.toPx()),
++        )
++        for (at in listOfNotNull(a, b)) drawLine(Color.White, Offset(at, inset), Offset(at, size.height - inset), line, StrokeCap.Round)
++    }
++}
++
++/** A and B to a tenth of a second, each heard as it's moved. */
++@Composable
++private fun AbLoopDialog(onDismiss: () -> Unit) {
++    val points by AbLoop.points.collectAsState()
++    val now = points ?: return
++    val b = now.bMs ?: return
++    AlertDialog(
++        onDismissRequest = onDismiss,
++        title = { Text(say("A-B loop", "Loop A-B")) },
++        text = {
++            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
++                AbPointRow("A", now.aMs) { AbLoop.moveA(it) }
++                AbPointRow("B", b) { AbLoop.moveB(it) }
++            }
++        },
++        confirmButton = { PrismTextButton(onClick = onDismiss) { Text(tr(R.string.close)) } },
++        dismissButton = { PrismTextButton(onClick = { AbLoop.clear(); onDismiss() }) { Text(tr(R.string.turn_off)) } },
++    )
++}
++
++@Composable
++private fun AbPointRow(name: String, ms: Long, onMove: (Long?) -> Unit) {
++    Column {
++        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
++            Text(
++                "$name  ${formatTime(ms)}.${ms % 1000 / 100}",
++                style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"), color = MaterialTheme.colorScheme.onSurface,
++            )
++            PrismTextButton(onClick = { onMove(null) }) { Text(say("Use now", "Usa ora")) }
++        }
++        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
++            for ((label, step) in STEPS) PrismTextButton(
++                onClick = { onMove(ms + step) }, contentPadding = PaddingValues(horizontal = 4.dp),
++            ) { Text(label, maxLines = 1) }
++        }
++    }
++}
++
++private val STEPS = listOf("−1 s" to -1_000L, "−0.1" to -100L, "+0.1" to 100L, "+1 s" to 1_000L)
+diff --git a/app/src/main/java/com/prism/music/ui/player/PlayerControls.kt b/app/src/main/java/com/prism/music/ui/player/PlayerControls.kt
+index c8e5f28867e6e921c29a02ba40740fd8cb7973c0..8e6e06560169e3c10dc142e571e7277ca9e14483 100644
+--- a/app/src/main/java/com/prism/music/ui/player/PlayerControls.kt
++++ b/app/src/main/java/com/prism/music/ui/player/PlayerControls.kt
+@@ -528,7 +528,7 @@ fun PlayerScrubber(positionMs: Long, durationMs: Long, centerLabel: @Composable
+         // Spectrum: a thin line, the played part in the split light (or the color picked for it).
+         ThinSlider(
+             value = shown,
+-            modifier = Modifier.testTag("progressBar").semantics { stateDescription = formatTime(if (length > 0) (shown * duration).toLong() else positionMs) }.then(
++            modifier = Modifier.abLoopBand(current?.id.takeIf { away == null }, duration).testTag("progressBar").semantics { stateDescription = formatTime(if (length > 0) (shown * duration).toLong() else positionMs) }.then(
+                 if (blendShape != null) Modifier.semantics { this[CrossfadeShapeKey] = blendShape.semanticsValue() } else Modifier,
+             ),
+             onValueChange = { scrub = it },
+@@ -1094,10 +1094,10 @@ fun PlayerActionRow(
+     val videoLoading by pc.videoLoading.collectAsState()
+     // Settings → Player → "Song / Video switch" off: audio only, the Video button goes.
+     val chosen = settings.player.buttons.filter { it != PlayerButton.VIDEO || settings.showVideoSwitch }
+-    // Six to a row still fits a small phone: the buttons narrow a little past four.
+-    val glyph = when { chosen.size >= 6 -> 46.dp; chosen.size == 5 -> 50.dp; else -> 56.dp }
+     // In one glass capsule (1.7), or (1.7.8, #155) as separate buttons spread across the row, as Prism 1.6 had them.
+     val pill = settings.view.buttonsPill
++    val glyph = abRowGlyphWidth(chosen.size, pill)
++    val playing by pc.currentSong.collectAsState()
+     ButtonsCapsule(pill) {
+         AnimatedContent(
+             queueOpen,
+@@ -1136,6 +1136,7 @@ fun PlayerActionRow(
+                 horizontalArrangement = if (pill) Arrangement.spacedBy(4.dp) else Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically,
+             ) {
+                 for (b in chosen) PlayerButtonGlyph(b, glyph, lyricsOpen, videoMode, videoAvailable, videoLoading, onToggleLyrics, onToggleQueue, onVideoMode, onButton)
++                AbLoopButton(glyph, enabled = playing?.isLive == false)
+             }
+         }
+     }

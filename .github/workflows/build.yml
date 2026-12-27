@@ -1,0 +1,147 @@
+name: Build Prism
+
+# Takes the latest Yigder/Prism, applies patches/*.patch, builds the APK and publishes it as a release.
+# Runs every day (only builds when something changed), on every push here, and by hand.
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  push:
+    branches: [ main ]
+    paths: [ 'patches/**', '.github/workflows/build.yml' ]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if this version was already published
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: Yigder/Prism
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.v.outputs.sha }}
+      tag: ${{ steps.v.outputs.tag }}
+      build: ${{ steps.v.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          sha=$(git ls-remote "https://github.com/$UPSTREAM" refs/heads/main | cut -f1)
+          test -n "$sha"
+          patch=$(cat patches/*.patch | sha256sum | cut -c1-7)
+          tag="prism-${sha:0:7}-$patch"
+          build=true
+          if [ "$FORCE" != "true" ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then build=false; fi
+          { echo "sha=$sha"; echo "tag=$tag"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+          echo "Upstream $sha, tag $tag, build: $build" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    outputs:
+      version: ${{ steps.apk.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: patches-repo
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.sha }}
+          path: prism
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Apply the patches
+        working-directory: prism
+        run: |
+          set -euo pipefail
+          for p in ../patches-repo/patches/*.patch; do
+            if git apply --check "$p" 2>/dev/null; then git apply "$p"
+            elif git apply --3way "$p"; then echo "Merged with upstream's changes: $(basename "$p")" >> "$GITHUB_STEP_SUMMARY"
+            else echo "::error::$(basename "$p") no longer fits the latest Prism and needs updating"; exit 1; fi
+          done
+          git status --short
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build the APK
+        working-directory: prism
+        run: >
+          ./gradlew :app:assembleRelease
+          -PsideBySide=ab "-PsideByLabel=Prism AB"
+          --no-daemon --no-parallel --max-workers=2 --no-build-cache
+          -Pkotlin.daemon.jvmargs=-Xmx6g
+      - id: apk
+        name: Collect the APK
+        working-directory: prism
+        run: |
+          set -euo pipefail
+          mkdir -p ../out
+          mapfile -t apks < <(find app/build/outputs/apk/release -name '*.apk')
+          test "${#apks[@]}" -eq 1
+          cp "${apks[0]}" ../out/unsigned.apk
+          version=$(sed -n 's/^ *versionName = "\([0-9A-Za-z.-]*\)".*/\1/p' app/build.gradle.kts | head -1)
+          echo "version=${version:-unknown}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: out/unsigned.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  # Signing is a job of its own, so the signing key is never around while upstream's code runs.
+  release:
+    needs: [ check, build ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk
+      - name: Sign and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_KEYSTORE: ${{ secrets.SIGNING_KEYSTORE }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          TAG: ${{ needs.check.outputs.tag }}
+          SHA: ${{ needs.check.outputs.sha }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          apk="Prism-AB-$VERSION.apk"
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          note="Updates install over each other."
+          if [ -n "$SIGNING_KEYSTORE" ]; then
+            printf '%s' "$SIGNING_KEYSTORE" | base64 -d > key.p12
+            "$tools/apksigner" sign --ks key.p12 --ks-type PKCS12 --ks-pass env:SIGNING_PASSWORD --out "$apk" unsigned.apk
+            rm -f key.p12
+          else
+            mv unsigned.apk "$apk"
+            note="Signed with a throwaway key (no SIGNING_KEYSTORE secret): uninstall Prism AB before installing another build."
+            echo "::warning::$note"
+          fi
+          "$tools/apksigner" verify --print-certs "$apk"
+          printf 'Prism %s from https://github.com/%s/commit/%s with the patches of this repo.\n\nInstalls beside the official Prism as "Prism AB". %s\n' \
+            "$VERSION" "$UPSTREAM" "$SHA" "$note" > notes.md
+          gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
+          gh release create "$TAG" "$apk" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Prism AB $VERSION (${SHA:0:7})" --notes-file notes.md --latest
