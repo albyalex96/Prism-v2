@@ -121,8 +121,8 @@ jobs:
       - name: Sign and publish
         env:
           GH_TOKEN: ${{ github.token }}
-          SIGNING_KEYSTORE: ${{ secrets.SIGNING_KEYSTORE }}
-          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          # Base64 of two lines: the keystore's password, then the PKCS12 keystore in base64.
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
           TAG: ${{ needs.check.outputs.tag }}
           SHA: ${{ needs.check.outputs.sha }}
           VERSION: ${{ needs.build.outputs.version }}
@@ -131,13 +131,17 @@ jobs:
           apk="Prism-AB-$VERSION.apk"
           tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           note="Updates install over each other."
-          if [ -n "$SIGNING_KEYSTORE" ]; then
-            printf '%s' "$SIGNING_KEYSTORE" | base64 -d > key.p12
+          if [ -n "$SIGNING_KEY" ]; then
+            key=$(printf '%s' "$SIGNING_KEY" | tr -d '[:space:]' | base64 -d) || { echo "::error::SIGNING_KEY isn't valid base64: paste it again"; exit 1; }
+            SIGNING_PASSWORD=$(printf '%s\n' "$key" | sed -n 1p)
+            export SIGNING_PASSWORD
+            echo "::add-mask::$SIGNING_PASSWORD"
+            printf '%s\n' "$key" | sed -n 2p | base64 -d > key.p12
             "$tools/apksigner" sign --ks key.p12 --ks-type PKCS12 --ks-pass env:SIGNING_PASSWORD --out "$apk" unsigned.apk
             rm -f key.p12
           else
             mv unsigned.apk "$apk"
-            note="Signed with a throwaway key (no SIGNING_KEYSTORE secret): uninstall Prism AB before installing another build."
+            note="Signed with a throwaway key (no SIGNING_KEY secret): uninstall Prism AB before installing another build."
             echo "::warning::$note"
           fi
           "$tools/apksigner" verify --print-certs "$apk"

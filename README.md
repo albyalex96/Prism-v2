@@ -15,7 +15,7 @@
 
 Se un giorno la patch non combacia più con il codice nuovo, la build fallisce e resta disponibile l'ultimo APK buono.
 
-Per firmare sempre con la stessa chiave servono i segreti `SIGNING_KEYSTORE` (PKCS12 in base64) e `SIGNING_PASSWORD`.
+Per firmare sempre con la stessa chiave serve un solo segreto, `SIGNING_KEY`: il base64 di due righe, cioè la password e il keystore PKCS12 in base64.
 
 ## Licenza
 
