@@ -2,7 +2,7 @@
 
 [Prism](https://github.com/Yigder/Prism) con due modifiche, ricompilato da solo a ogni aggiornamento dell'originale.
 
-**[Scarica l'ultimo APK](../../releases/latest)**: si installa accanto a Prism ufficiale, con il nome "Prism AB".
+**[Scarica l'ultimo APK](../../releases/latest)**: si installa accanto a Prism ufficiale, con lo stesso nome.
 
 ## Le modifiche
 
