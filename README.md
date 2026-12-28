@@ -6,7 +6,7 @@
 
 ## Le modifiche
 
-- **Loop A-B**: un pulsante nell'ultima riga del player. Primo tocco: punto A. Secondo: punto B, e parte il loop. Terzo: spento. Tenendo premuto si regolano i due punti al decimo di secondo.
+- **Loop A-B**: un pulsante nell'ultima riga del player. Primo tocco: punto A. Secondo: punto B, e parte il loop. Terzo: spento. Tenendo premuto si regolano i due punti al decimo di secondo. A e B si possono anche trascinare sulla barra di riproduzione. Il tratto in loop resta in memoria, senza ricaricamenti.
 - **Barra nel centro di controllo (Xiaomi, Redmi, POCO)**: non sparisce più quando la si tocca.
 - **Pulsanti nel centro di controllo**: sempre nello stesso ordine, A-B, precedente, play, successivo, loop. "Successivo" c'è sempre: se la coda è finita passa a un brano simile di Autoplay o, se Autoplay è spento, fa ripartire la canzone.
 
