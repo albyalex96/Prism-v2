@@ -1,11 +1,13 @@
 diff --git a/app/src/main/java/com/prism/music/playback/AbLoop.kt b/app/src/main/java/com/prism/music/playback/AbLoop.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..d495659c81b52ef0467c337a152a9168065b7e27
+index 0000000000000000000000000000000000000000..a87cbac4d91612d2662122277232fc7d3891043e
 --- /dev/null
 +++ b/app/src/main/java/com/prism/music/playback/AbLoop.kt
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,207 @@
 +package com.prism.music.playback
 +
++import android.os.Handler
++import android.os.SystemClock
 +import androidx.media3.common.MediaItem
 +import androidx.media3.common.Player
 +import androidx.media3.common.Timeline
@@ -66,6 +68,27 @@ index 0000000000000000000000000000000000000000..d495659c81b52ef0467c337a152a9168
 +    private var changed: () -> Unit = {}
 +    private var atB: PlayerMessage? = null
 +
++    /** From where the song's loaded sound is kept once played (microseconds), so a jump back to A finds it in memory. */
++    @Volatile private var keepUs = Long.MAX_VALUE
++    private var jumpedAt = -JUMP_MS
++
++    /**
++     * A jump back to A is under way: a few ms of "loading" as the player finds its place, not shown as such (the control
++     * center's play button turned into a spinner at each round). Longer than [JUMP_MS], it's a real wait.
++     */
++    val jumping: Boolean get() = SystemClock.elapsedRealtime() - jumpedAt < JUMP_MS
++
++    /** Told when a jump took longer than that, for the loading to show after all. */
++    var stillLoading: (() -> Unit)? = null
++
++    /**
++     * Up to where a player may let go of loaded media, when it asks to up to [positionUs]: no further than A. With
++     * [loadedBytes] in memory near the player's cap (long lossless files, music videos) it goes as before: what's kept
++     * would leave no room to load ahead, and the jump reads from the song cache instead. Playback thread.
++     */
++    fun discardTo(positionUs: Long, loadedBytes: Int): Long =
++        if (positionUs <= keepUs || loadedBytes > PlayerBuffers.mainBytes() / 10 * 6) positionUs else keepUs
++
 +    /** [allowed]: not while casting or in a Listen together session. [changed]: the loop went on or off. */
 +    fun attach(p: ExoPlayer, allowed: () -> Boolean, changed: () -> Unit) {
 +        detach()
@@ -98,7 +121,7 @@ index 0000000000000000000000000000000000000000..d495659c81b52ef0467c337a152a9168
 +        }
 +        val closed = now.closedAt(p.currentPosition, p.duration) ?: return Tap.TOO_CLOSE
 +        set(closed)
-+        p.seekTo(closed.aMs)
++        jump(p, closed.aMs)
 +        return Tap.LOOPING
 +    }
 +
@@ -126,6 +149,8 @@ index 0000000000000000000000000000000000000000..d495659c81b52ef0467c337a152a9168
 +    private fun set(to: AbPoints?) {
 +        val was = active
 +        _points.value = to
++        // A little before A: moving it back a step finds that in memory too.
++        keepUs = to?.let { (it.aMs - KEEP_BEFORE_MS).coerceAtLeast(0L) * 1000 } ?: Long.MAX_VALUE
 +        arm()
 +        if (was != active) changed()
 +    }
@@ -150,7 +175,13 @@ index 0000000000000000000000000000000000000000..d495659c81b52ef0467c337a152a9168
 +        // A little room: the message may come a few ms ahead of the place the player gives.
 +        if (now.bMs == null || p.currentPosition < now.bMs - 100) return
 +        if (!allowed() || !now.isFor(p.currentMediaItem)) { clear(); return }
-+        p.seekTo(now.aMs)
++        jump(p, now.aMs)
++    }
++
++    private fun jump(p: ExoPlayer, toMs: Long) {
++        jumpedAt = SystemClock.elapsedRealtime()
++        p.seekTo(toMs)
++        Handler(p.applicationLooper).postDelayed({ if (!jumping && p.playbackState == Player.STATE_BUFFERING) stillLoading?.invoke() }, JUMP_MS + 20)
 +    }
 +
 +    private fun AbPoints.isFor(item: MediaItem?) = item != null && item.mediaId == songId && item.videoModeId == videoId
@@ -177,9 +208,11 @@ index 0000000000000000000000000000000000000000..d495659c81b52ef0467c337a152a9168
 +    }
 +
 +    private const val LEAD_IN_MS = 2_000L
++    private const val KEEP_BEFORE_MS = 1_500L
++    private const val JUMP_MS = 1_000L
 +}
 diff --git a/app/src/main/java/com/prism/music/playback/CarLyrics.kt b/app/src/main/java/com/prism/music/playback/CarLyrics.kt
-index d1b3d2cd209fb96a20c63e8df48cb33218d75f9b..a6302a32ef89603cedf7bd07303deca1a1b6d7cb 100644
+index d1b3d2cd209fb96a20c63e8df48cb33218d75f9b..177c0c57db555b60dbec5946b419d900e294181c 100644
 --- a/app/src/main/java/com/prism/music/playback/CarLyrics.kt
 +++ b/app/src/main/java/com/prism/music/playback/CarLyrics.kt
 @@ -153,6 +153,7 @@ class LyricsOverlayPlayer(player: Player) : ForwardingSimpleBasePlayer(player) {
@@ -190,7 +223,7 @@ index d1b3d2cd209fb96a20c63e8df48cb33218d75f9b..a6302a32ef89603cedf7bd07303deca1
          val order = shown
          val real = if (order != null && mediaItemIndex in order.indices) order[mediaItemIndex] else mediaItemIndex
          // 1.8.8 "Blend when I skip": Next, Previous and a jump in the queue may be taken over (the song heard carries on).
-@@ -165,12 +166,16 @@ class LyricsOverlayPlayer(player: Player) : ForwardingSimpleBasePlayer(player) {
+@@ -165,12 +166,17 @@ class LyricsOverlayPlayer(player: Player) : ForwardingSimpleBasePlayer(player) {
          return super.handleSeek(real, positionMs, seekCommand)
      }
  
@@ -204,6 +237,7 @@ index d1b3d2cd209fb96a20c63e8df48cb33218d75f9b..a6302a32ef89603cedf7bd07303deca1
          var s = super.getState()
          shown = null
 +        s = s.buildUpon().setAvailableCommands(NotificationButtons.withSkips(s.availableCommands, s.timeline.windowCount)).build()
++        if (AbLoop.jumping && s.playbackState == Player.STATE_BUFFERING && s.playWhenReady) s = s.buildUpon().setPlaybackState(Player.STATE_READY).build()
          remote?.volume?.let { v ->
              s = s.buildUpon()
                  .setDeviceInfo(androidx.media3.common.DeviceInfo.Builder(androidx.media3.common.DeviceInfo.PLAYBACK_TYPE_REMOTE).setMinVolume(0).setMaxVolume(RemoteVolume.STEPS).build())
@@ -279,7 +313,7 @@ index 0000000000000000000000000000000000000000..3ab550e99db3da1dfded42949407a69b
 +    }
 +}
 diff --git a/app/src/main/java/com/prism/music/playback/PlaybackService.kt b/app/src/main/java/com/prism/music/playback/PlaybackService.kt
-index 98cca8d8a2a390c7fd7b46109717853103eae4ec..b0981f106541c327751ec3b248656e81eb09e150 100644
+index 98cca8d8a2a390c7fd7b46109717853103eae4ec..1b6a51843fb9239678dd8bc9d53e5203d1b6115a 100644
 --- a/app/src/main/java/com/prism/music/playback/PlaybackService.kt
 +++ b/app/src/main/java/com/prism/music/playback/PlaybackService.kt
 @@ -231,7 +231,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
@@ -307,7 +341,15 @@ index 98cca8d8a2a390c7fd7b46109717853103eae4ec..b0981f106541c327751ec3b248656e81
          // I92: the session shows the chosen song from the press; the heart follows it.
          // (Every change of the song shown, or of the blend's phase: tellShown already skips repeats. A cache of the id
          // here went stale across normal song changes, so a blend back to a song kept the last one's heart.)
-@@ -2229,7 +2231,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+@@ -728,6 +730,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+         })
+         restoreQueue()
+         c.player.attach(this)
++        AbLoop.stillLoading = sessionPlayer::remoteChanged
+     }
+ 
+     private lateinit var mix: MixEngine
+@@ -2229,7 +2232,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
       * suggestions as it nears its end: seeded by the song for a single-song
       * play, or by the last track of an album / playlist.
       */
@@ -316,7 +358,7 @@ index 98cca8d8a2a390c7fd7b46109717853103eae4ec..b0981f106541c327751ec3b248656e81
          val src = c.queue.source.value
          // Still looking for a queue that's been replaced, whoever replaced it (a car, a watch, a spoken request).
          if (autoplayJob != null && autoplayFor !== src) dropAutoplay()
-@@ -2240,7 +2242,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+@@ -2240,7 +2243,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
          if (refusals.holdsAutoplay) return
          // No music radio after a podcast episode.
          if (player.currentMediaItem?.toSong()?.isEpisode == true) return
@@ -325,7 +367,7 @@ index 98cca8d8a2a390c7fd7b46109717853103eae4ec..b0981f106541c327751ec3b248656e81
          // Songs still to come in play order: shuffled, the place in the list says nothing about how many are left.
          if (upcoming(3).size >= 3 || c.queue.autoplayLoading) return
          // A radio that ran dry may have moved on to another song's radio (No repeats this session).
-@@ -2344,6 +2346,22 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+@@ -2344,6 +2347,22 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
          }
      }
  
@@ -348,7 +390,7 @@ index 98cca8d8a2a390c7fd7b46109717853103eae4ec..b0981f106541c327751ec3b248656e81
      /** Autoplay's look for more songs, while it's out, and the queue it's for. */
      @Volatile private var autoplayJob: kotlinx.coroutines.Job? = null
      private var autoplayFor: QueueSource? = null
-@@ -3388,7 +3406,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+@@ -3388,7 +3407,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
          val liked = id != null && id in c.library.likedIds.value
          fun button(icon: Int, name: String, command: SessionCommand) =
              CommandButton.Builder(icon).setDisplayName(name).setSessionCommand(command).setSlots(CommandButton.SLOT_OVERFLOW).build()
@@ -357,7 +399,7 @@ index 98cca8d8a2a390c7fd7b46109717853103eae4ec..b0981f106541c327751ec3b248656e81
              when (b) {
                  SessionButton.LIKE -> button(if (liked) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED, if (liked) tr(R.string.remove_from_liked) else tr(R.string.widget_like), likeCommand)
                  SessionButton.SHUFFLE -> button(if (player.shuffleModeEnabled) CommandButton.ICON_SHUFFLE_ON else CommandButton.ICON_SHUFFLE_OFF, if (player.shuffleModeEnabled) tr(R.string.shuffle_off) else tr(R.string.shuffle), shuffleCommand)
-@@ -3414,8 +3432,8 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+@@ -3414,8 +3433,8 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
                  .setPlayerCommand(Player.COMMAND_SEEK_TO_PREVIOUS).setSlots(CommandButton.SLOT_BACK).build(),
              CommandButton.Builder(CommandButton.ICON_NEXT).setDisplayName(tr(R.string.widget_next))
                  .setPlayerCommand(Player.COMMAND_SEEK_TO_NEXT).setSlots(CommandButton.SLOT_FORWARD).build(),
@@ -368,7 +410,7 @@ index 98cca8d8a2a390c7fd7b46109717853103eae4ec..b0981f106541c327751ec3b248656e81
          pushWidgets()
      }
  
-@@ -3869,6 +3887,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+@@ -3869,6 +3888,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
                      Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
                      else -> Player.REPEAT_MODE_OFF
                  }
@@ -377,7 +419,7 @@ index 98cca8d8a2a390c7fd7b46109717853103eae4ec..b0981f106541c327751ec3b248656e81
                  radioCommand.customAction -> player.currentMediaItem?.toSong()?.let { c.player.playRadio(it, announce = true) }
                  dislikeCommand.customAction -> songShown()?.toSong()?.let { song ->
 diff --git a/app/src/main/java/com/prism/music/playback/PlayerConnection.kt b/app/src/main/java/com/prism/music/playback/PlayerConnection.kt
-index bdad0a0eb77f424e81c2b27504671dc801d7581b..285d5917492737a5bb6ea9f0289ef10d608bb932 100644
+index bdad0a0eb77f424e81c2b27504671dc801d7581b..7923608e9a092470fa1e4876aeb3084932edaf70 100644
 --- a/app/src/main/java/com/prism/music/playback/PlayerConnection.kt
 +++ b/app/src/main/java/com/prism/music/playback/PlayerConnection.kt
 @@ -442,6 +442,7 @@ class PlayerConnection(private val context: Context, private val c: AppContainer
@@ -396,6 +438,30 @@ index bdad0a0eb77f424e81c2b27504671dc801d7581b..285d5917492737a5bb6ea9f0289ef10d
          carryJob?.cancel()
          carryJob = null
          service?.player?.removeListener(this)
+@@ -1937,7 +1939,7 @@ class PlayerConnection(private val context: Context, private val c: AppContainer
+         if (changed) _videoFailedFor.value = null
+         _current.value = song
+         // #610: at a crossfade's hand-over the next song loads while Mix's second player plays the ending one: playing.
+-        val (playing, loading) = shownPlayState(p.playbackState, p.isPlaying, p.playWhenReady, c.mixState.carrying.value.let { it != null && it == item?.mediaId })
++        val (playing, loading) = shownPlayState(p.playbackState, p.isPlaying, p.playWhenReady, AbLoop.jumping || c.mixState.carrying.value.let { it != null && it == item?.mediaId })
+         _isPlaying.value = playing || castPlays(p)
+         _buffering.value = loading || p.playbackState == Player.STATE_IDLE && p.playWhenReady && service?.movingOn == true
+         _playAsked.value = p.playWhenReady
+diff --git a/app/src/main/java/com/prism/music/playback/PrepareGate.kt b/app/src/main/java/com/prism/music/playback/PrepareGate.kt
+index 23afc73d3536126c77e2d678815ba2d7bf03fd49..1cf51b067f87a1595ecb11af0c0f80199d6a3680 100644
+--- a/app/src/main/java/com/prism/music/playback/PrepareGate.kt
++++ b/app/src/main/java/com/prism/music/playback/PrepareGate.kt
+@@ -199,7 +199,9 @@ internal class GatedMediaPeriod(
+     ): Long = inner?.selectTracks(selections, mayRetainStreamFlags, streams, streamResetFlags, positionUs) ?: positionUs
+ 
+     override fun discardBuffer(positionUs: Long, toKeyframe: Boolean) {
+-        inner?.discardBuffer(positionUs, toKeyframe)
++        // The A/B loop's part stays in memory (from a keyframe on, for a music video).
++        val to = AbLoop.discardTo(positionUs, allocator.totalBytesAllocated)
++        inner?.discardBuffer(to, toKeyframe || to != positionUs)
+     }
+ 
+     override fun readDiscontinuity(): Long = inner?.readDiscontinuity() ?: C.TIME_UNSET
 diff --git a/app/src/main/java/com/prism/music/playback/XiaomiSeekBar.kt b/app/src/main/java/com/prism/music/playback/XiaomiSeekBar.kt
 new file mode 100644
 index 0000000000000000000000000000000000000000..b834b7fd55a2c5db3812e78ace86e80e13930b97
