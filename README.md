@@ -7,7 +7,8 @@
 ## Le modifiche
 
 - **Loop A-B**: un pulsante nell'ultima riga del player. Primo tocco: punto A. Secondo: punto B, e parte il loop. Terzo: spento. Tenendo premuto si regolano i due punti al decimo di secondo.
-- **Barra nel centro di controllo (Xiaomi, Redmi, POCO)**: non deve più sparire quando la si tocca.
+- **Barra nel centro di controllo (Xiaomi, Redmi, POCO)**: non sparisce più quando la si tocca.
+- **Pulsanti nel centro di controllo**: sempre nello stesso ordine, A-B, precedente, play, successivo, loop. "Successivo" c'è sempre: se la coda è finita passa a un brano simile di Autoplay o, se Autoplay è spento, fa ripartire la canzone.
 
 ## Come funziona
 

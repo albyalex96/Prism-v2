@@ -1,6 +1,6 @@
 diff --git a/app/src/main/java/com/prism/music/playback/AbLoop.kt b/app/src/main/java/com/prism/music/playback/AbLoop.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..d428fac647fc2bd158b55bf68df4d8748ac03486
+index 0000000000000000000000000000000000000000..d495659c81b52ef0467c337a152a9168065b7e27
 --- /dev/null
 +++ b/app/src/main/java/com/prism/music/playback/AbLoop.kt
 @@ -0,0 +1,174 @@
@@ -91,7 +91,7 @@ index 0000000000000000000000000000000000000000..d428fac647fc2bd158b55bf68df4d874
 +        val item = p.currentMediaItem ?: return Tap.UNAVAILABLE
 +        val now = _points.value?.takeIf { it.isFor(item) }
 +        if (now?.bMs != null) { clear(); return Tap.OFF }
-+        if (!allowed()) { clear(); return Tap.UNAVAILABLE }
++        if (!allowed() || p.isCurrentMediaItemLive) { clear(); return Tap.UNAVAILABLE }
 +        if (now == null) {
 +            set(AbPoints(item.mediaId, item.videoModeId, p.currentPosition.coerceAtLeast(0L)))
 +            return Tap.A_SET
@@ -178,6 +178,35 @@ index 0000000000000000000000000000000000000000..d428fac647fc2bd158b55bf68df4d874
 +
 +    private const val LEAD_IN_MS = 2_000L
 +}
+diff --git a/app/src/main/java/com/prism/music/playback/CarLyrics.kt b/app/src/main/java/com/prism/music/playback/CarLyrics.kt
+index d1b3d2cd209fb96a20c63e8df48cb33218d75f9b..a6302a32ef89603cedf7bd07303deca1a1b6d7cb 100644
+--- a/app/src/main/java/com/prism/music/playback/CarLyrics.kt
++++ b/app/src/main/java/com/prism/music/playback/CarLyrics.kt
+@@ -153,6 +153,7 @@ class LyricsOverlayPlayer(player: Player) : ForwardingSimpleBasePlayer(player) {
+     }
+ 
+     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): com.google.common.util.concurrent.ListenableFuture<*> {
++        if (NotificationButtons.nowhere(mediaItemIndex, seekCommand, nextAtEnd)) return com.google.common.util.concurrent.Futures.immediateVoidFuture()
+         val order = shown
+         val real = if (order != null && mediaItemIndex in order.indices) order[mediaItemIndex] else mediaItemIndex
+         // 1.8.8 "Blend when I skip": Next, Previous and a jump in the queue may be taken over (the song heard carries on).
+@@ -165,12 +166,16 @@ class LyricsOverlayPlayer(player: Player) : ForwardingSimpleBasePlayer(player) {
+         return super.handleSeek(real, positionMs, seekCommand)
+     }
+ 
++    /** Next was pressed with no song after this one ([NotificationButtons]). */
++    var nextAtEnd: (() -> Unit)? = null
++
+     /** A skip to a place in the queue ([Player] command [seekCommand]); true when it was taken over ([SkipFade.press]). */
+     var skipHook: ((index: Int, seekCommand: Int) -> Boolean)? = null
+ 
+     override fun getState(): State {
+         var s = super.getState()
+         shown = null
++        s = s.buildUpon().setAvailableCommands(NotificationButtons.withSkips(s.availableCommands, s.timeline.windowCount)).build()
+         remote?.volume?.let { v ->
+             s = s.buildUpon()
+                 .setDeviceInfo(androidx.media3.common.DeviceInfo.Builder(androidx.media3.common.DeviceInfo.PLAYBACK_TYPE_REMOTE).setMinVolume(0).setMaxVolume(RemoteVolume.STEPS).build())
 diff --git a/app/src/main/java/com/prism/music/playback/Mix.kt b/app/src/main/java/com/prism/music/playback/Mix.kt
 index 0194888826cf60345ff280f0fd0677b95c46fd25..c1494eb3cf102a960a36b27ce4638b444e84a630 100644
 --- a/app/src/main/java/com/prism/music/playback/Mix.kt
@@ -191,19 +220,162 @@ index 0194888826cf60345ff280f0fd0677b95c46fd25..c1494eb3cf102a960a36b27ce4638b44
  
      /** One step; returns how long to wait before the next. */
      private fun tick(): Long {
+diff --git a/app/src/main/java/com/prism/music/playback/NotificationButtons.kt b/app/src/main/java/com/prism/music/playback/NotificationButtons.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ab550e99db3da1dfded42949407a69b2efa2a95
+--- /dev/null
++++ b/app/src/main/java/com/prism/music/playback/NotificationButtons.kt
+@@ -0,0 +1,52 @@
++package com.prism.music.playback
++
++import android.os.Bundle
++import androidx.media3.common.C
++import androidx.media3.common.Player
++import androidx.media3.session.CommandButton
++import androidx.media3.session.SessionCommand
++import com.prism.music.R
++import com.prism.music.Strings
++import com.prism.music.data.prefs.SessionButton
++
++/** The A/B loop's own words, kept here (not in strings.xml) so this change stays apart from Prism's files. */
++internal fun abSay(en: String, it: String) =
++    if (runCatching { Strings.resources?.configuration?.locales?.get(0)?.language }.getOrNull() == "it") it else en
++
++/**
++ * The control center's buttons, always in the same places: A-B, previous, play, next, repeat.
++ *
++ * Android has five places there: play, previous, next, and two for an app's own buttons (the first left, the second
++ * right). With no next song it dropped Next and moved the app's first button into its place, so the others changed
++ * sides. The session therefore always offers previous and next ([withSkips]).
++ */
++@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
++internal object NotificationButtons {
++    val abCommand = SessionCommand("prism.AB_LOOP", Bundle.EMPTY)
++
++    /** The listener's buttons with repeat first; [withAb] then goes before it. The rest only show in a car. */
++    fun order(chosen: List<SessionButton>): List<SessionButton> = (listOf(SessionButton.REPEAT) + chosen).distinct()
++
++    fun withAb(buttons: List<CommandButton>): List<CommandButton> {
++        val points = AbLoop.points.value
++        val (icon, name) = when {
++            points == null -> R.drawable.ic_ab_loop_off to abSay("Set point A", "Imposta il punto A")
++            points.bMs == null -> R.drawable.ic_ab_loop_a to abSay("Set point B", "Imposta il punto B")
++            else -> R.drawable.ic_ab_loop_on to abSay("Turn off the A-B loop", "Disattiva il loop A-B")
++        }
++        val ab = CommandButton.Builder(CommandButton.ICON_UNDEFINED).setCustomIconResId(icon).setDisplayName(name)
++            .setSessionCommand(abCommand).setSlots(CommandButton.SLOT_OVERFLOW).build()
++        return listOf(ab) + buttons
++    }
++
++    /** [state]'s commands with previous and next in them whatever the queue holds, while there's a song at all. */
++    fun withSkips(commands: Player.Commands, songs: Int): Player.Commands =
++        if (songs == 0) commands else commands.buildUpon().addAll(Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_NEXT).build()
++
++    /** A skip with nowhere to go ([index] unset): true when it's dealt with here, a Next by [atEnd]. */
++    fun nowhere(index: Int, command: Int, atEnd: (() -> Unit)?): Boolean {
++        if (index != C.INDEX_UNSET) return false
++        if (command == Player.COMMAND_SEEK_TO_NEXT || command == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM) atEnd?.invoke()
++        return true
++    }
++}
 diff --git a/app/src/main/java/com/prism/music/playback/PlaybackService.kt b/app/src/main/java/com/prism/music/playback/PlaybackService.kt
-index 98cca8d8a2a390c7fd7b46109717853103eae4ec..60710e23a646b86f046d65cabbd41e4e12d4ba8b 100644
+index 98cca8d8a2a390c7fd7b46109717853103eae4ec..b0981f106541c327751ec3b248656e81eb09e150 100644
 --- a/app/src/main/java/com/prism/music/playback/PlaybackService.kt
 +++ b/app/src/main/java/com/prism/music/playback/PlaybackService.kt
-@@ -3415,7 +3415,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+@@ -231,7 +231,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+     // 1.7.4: buttons the listener can put beside play (Settings → Player → Buttons → Notification and car).
+     private val back10Command = SessionCommand("prism.BACK_10", Bundle.EMPTY)
+     private val ahead30Command = SessionCommand("prism.AHEAD_30", Bundle.EMPTY)
+-    private val customCommands get() = listOf(likeCommand, shuffleCommand, repeatCommand, lyricsCommand, radioCommand, dislikeCommand, back10Command, ahead30Command)
++    private val customCommands get() = listOf(likeCommand, shuffleCommand, repeatCommand, lyricsCommand, radioCommand, dislikeCommand, back10Command, ahead30Command, NotificationButtons.abCommand)
+     /** What the media session (Android Auto, the notification) sees: the player, with lyrics laid over the title and cover. */
+     private lateinit var sessionPlayer: LyricsOverlayPlayer
+     private lateinit var carLyrics: CarLyrics
+@@ -556,6 +556,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+             }
+         }
+         scope.launch { c.library.likedIds.collect { updateButtons() } }
++        scope.launch { AbLoop.points.collect { updateButtons() } }
+         // I203: the download list loads in the background; a car that connected before it arrived gets the restored song when it does.
+         // Only that restored queue: one the listener stopped (Prism swiped away, I330) stays stopped (1.9.0 check, P3).
+         scope.launch { c.downloads.downloads.collect { if (carControllers.isNotEmpty() && restoredIdle) prepareForCar() } }
+@@ -651,6 +652,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+             onSettled = ::restoreMusicSpeed,
+         )
+         sessionPlayer.skipHook = { index, command -> sessionSkipKind(command)?.let { skipFade.press(it, index) } == true }
++        sessionPlayer.nextAtEnd = ::nextAtEnd
+         // I92: the session shows the chosen song from the press; the heart follows it.
+         // (Every change of the song shown, or of the blend's phase: tellShown already skips repeats. A cache of the id
+         // here went stale across normal song changes, so a blend back to a song kept the last one's heart.)
+@@ -2229,7 +2231,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+      * suggestions as it nears its end: seeded by the song for a single-song
+      * play, or by the last track of an album / playlist.
+      */
+-    fun maybeAutoplay() {
++    fun maybeAutoplay(asked: Boolean = false) {
+         val src = c.queue.source.value
+         // Still looking for a queue that's been replaced, whoever replaced it (a car, a watch, a spoken request).
+         if (autoplayJob != null && autoplayFor !== src) dropAutoplay()
+@@ -2240,7 +2242,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+         if (refusals.holdsAutoplay) return
+         // No music radio after a podcast episode.
+         if (player.currentMediaItem?.toSong()?.isEpisode == true) return
+-        if (src.kind != QueueKind.SINGLE && !radio && player.repeatMode != Player.REPEAT_MODE_OFF) return
++        if (!asked && src.kind != QueueKind.SINGLE && !radio && player.repeatMode != Player.REPEAT_MODE_OFF) return
+         // Songs still to come in play order: shuffled, the place in the list says nothing about how many are left.
+         if (upcoming(3).size >= 3 || c.queue.autoplayLoading) return
+         // A radio that ran dry may have moved on to another song's radio (No repeats this session).
+@@ -2344,6 +2346,22 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+         }
+     }
+ 
++    private var nextAtEndJob: kotlinx.coroutines.Job? = null
++
++    /** Next pressed in the control center with nothing after this song: on to one of Autoplay's, else this one again. */
++    private fun nextAtEnd() {
++        if (nextAtEndJob?.isActive == true || player.mediaItemCount == 0 || c.queue.followingHost) return
++        val from = player.currentMediaItem?.mediaId
++        maybeAutoplay(asked = true)
++        nextAtEndJob = scope.launch {
++            val until = SystemClock.elapsedRealtime() + AUTOPLAY_WAIT_MS
++            while (!player.hasNextMediaItem() && c.queue.autoplayLoading && SystemClock.elapsedRealtime() < until) delay(200)
++            // Another song was chosen meanwhile.
++            if (player.currentMediaItem?.mediaId != from) return@launch
++            if (player.hasNextMediaItem()) player.seekToNextMediaItem() else player.seekTo(0)
++        }
++    }
++
+     /** Autoplay's look for more songs, while it's out, and the queue it's for. */
+     @Volatile private var autoplayJob: kotlinx.coroutines.Job? = null
+     private var autoplayFor: QueueSource? = null
+@@ -3388,7 +3406,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+         val liked = id != null && id in c.library.likedIds.value
+         fun button(icon: Int, name: String, command: SessionCommand) =
+             CommandButton.Builder(icon).setDisplayName(name).setSessionCommand(command).setSlots(CommandButton.SLOT_OVERFLOW).build()
+-        val custom = c.settings.current.sessionButtons.map { b ->
++        val custom = NotificationButtons.order(c.settings.current.sessionButtons).map { b ->
+             when (b) {
+                 SessionButton.LIKE -> button(if (liked) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED, if (liked) tr(R.string.remove_from_liked) else tr(R.string.widget_like), likeCommand)
+                 SessionButton.SHUFFLE -> button(if (player.shuffleModeEnabled) CommandButton.ICON_SHUFFLE_ON else CommandButton.ICON_SHUFFLE_OFF, if (player.shuffleModeEnabled) tr(R.string.shuffle_off) else tr(R.string.shuffle), shuffleCommand)
+@@ -3414,8 +3432,8 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+                 .setPlayerCommand(Player.COMMAND_SEEK_TO_PREVIOUS).setSlots(CommandButton.SLOT_BACK).build(),
              CommandButton.Builder(CommandButton.ICON_NEXT).setDisplayName(tr(R.string.widget_next))
                  .setPlayerCommand(Player.COMMAND_SEEK_TO_NEXT).setSlots(CommandButton.SLOT_FORWARD).build(),
-         ) else emptyList()) + custom
+-        ) else emptyList()) + custom
 -        session.setMediaButtonPreferences(buttons)
++        ) else emptyList()) + NotificationButtons.withAb(custom)
 +        XiaomiSeekBar.setButtons(session, buttons, ownSkips = watchPaired)
          pushWidgets()
      }
  
+@@ -3869,6 +3887,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+                     Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+                     else -> Player.REPEAT_MODE_OFF
+                 }
++                NotificationButtons.abCommand.customAction -> AbLoop.tap()
+                 lyricsCommand.customAction -> carLyrics.toggle()
+                 radioCommand.customAction -> player.currentMediaItem?.toSong()?.let { c.player.playRadio(it, announce = true) }
+                 dislikeCommand.customAction -> songShown()?.toSong()?.let { song ->
 diff --git a/app/src/main/java/com/prism/music/playback/PlayerConnection.kt b/app/src/main/java/com/prism/music/playback/PlayerConnection.kt
 index bdad0a0eb77f424e81c2b27504671dc801d7581b..285d5917492737a5bb6ea9f0289ef10d608bb932 100644
 --- a/app/src/main/java/com/prism/music/playback/PlayerConnection.kt
@@ -257,10 +429,10 @@ index 0000000000000000000000000000000000000000..b834b7fd55a2c5db3812e78ace86e80e
 +}
 diff --git a/app/src/main/java/com/prism/music/ui/player/AbLoopControls.kt b/app/src/main/java/com/prism/music/ui/player/AbLoopControls.kt
 new file mode 100644
-index 0000000000000000000000000000000000000000..5b9737a42b39ffb91f6b44d14cc554a520d28641
+index 0000000000000000000000000000000000000000..0d3a4bfdd5e23af513573563c029ff10cacdfc79
 --- /dev/null
 +++ b/app/src/main/java/com/prism/music/ui/player/AbLoopControls.kt
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,175 @@
 +package com.prism.music.ui.player
 +
 +import android.widget.Toast
@@ -305,15 +477,11 @@ index 0000000000000000000000000000000000000000..5b9737a42b39ffb91f6b44d14cc554a5
 +import androidx.compose.ui.unit.dp
 +import androidx.compose.ui.unit.sp
 +import com.prism.music.R
-+import com.prism.music.Strings
 +import com.prism.music.playback.AbLoop
++import com.prism.music.playback.abSay as say
 +import com.prism.music.tr
 +import com.prism.music.ui.components.PrismTextButton
 +import com.prism.music.ui.theme.rememberHaptics
-+
-+/** The loop's own words, kept here (not in strings.xml) so this change stays apart from Prism's files. */
-+private fun say(en: String, it: String) =
-+    if (runCatching { Strings.resources?.configuration?.locales?.get(0)?.language }.getOrNull() == "it") it else en
 +
 +/** How wide each of the bottom row's buttons is, with the A/B one beside the [chosen] ones. */
 +internal fun abRowGlyphWidth(chosen: Int, pill: Boolean): Dp = when {
@@ -474,3 +642,97 @@ index c8e5f28867e6e921c29a02ba40740fd8cb7973c0..8e6e06560169e3c10dc142e571e7277c
              }
          }
      }
+diff --git a/app/src/main/res/drawable/ic_ab_loop_a.xml b/app/src/main/res/drawable/ic_ab_loop_a.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1bdb8b427c11e1602018f0f5b13714ef6cd6d22
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_ab_loop_a.xml
+@@ -0,0 +1,27 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- The A-B loop's button in the media controls: A is set, B isn't yet. -->
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:pathData="M2.5,16 L6.5,5 L10.5,16 M4,12.2 L9,12.2"
++        android:strokeAlpha="1"
++        android:strokeColor="#FFFFFFFF"
++        android:strokeWidth="2"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round" />
++    <path
++        android:pathData="M14.5,5 L17.7,5 A2.6,2.6 0 0 1 17.7,10.2 L14.5,10.2 M17.7,10.2 L18.1,10.2 A2.9,2.9 0 0 1 18.1,16 L14.5,16 L14.5,5"
++        android:strokeAlpha="0.45"
++        android:strokeColor="#FFFFFFFF"
++        android:strokeWidth="2"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round" />
++    <path
++        android:pathData="M2.5,20.5 L10.5,20.5"
++        android:strokeColor="#FFFFFFFF"
++        android:strokeWidth="2"
++        android:strokeLineCap="round" />
++</vector>
+diff --git a/app/src/main/res/drawable/ic_ab_loop_off.xml b/app/src/main/res/drawable/ic_ab_loop_off.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..8307876e5d73fc6e241e532cde2327c14a48d901
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_ab_loop_off.xml
+@@ -0,0 +1,22 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- The A-B loop's button in the media controls: off. -->
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:pathData="M2.5,16 L6.5,5 L10.5,16 M4,12.2 L9,12.2"
++        android:strokeAlpha="0.6"
++        android:strokeColor="#FFFFFFFF"
++        android:strokeWidth="2"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round" />
++    <path
++        android:pathData="M14.5,5 L17.7,5 A2.6,2.6 0 0 1 17.7,10.2 L14.5,10.2 M17.7,10.2 L18.1,10.2 A2.9,2.9 0 0 1 18.1,16 L14.5,16 L14.5,5"
++        android:strokeAlpha="0.6"
++        android:strokeColor="#FFFFFFFF"
++        android:strokeWidth="2"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round" />
++</vector>
+diff --git a/app/src/main/res/drawable/ic_ab_loop_on.xml b/app/src/main/res/drawable/ic_ab_loop_on.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1617a86af967b71c8b121c213f442dbe2d4b97b
+--- /dev/null
++++ b/app/src/main/res/drawable/ic_ab_loop_on.xml
+@@ -0,0 +1,27 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- The A-B loop's button in the media controls: looping. -->
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="24dp"
++    android:height="24dp"
++    android:viewportWidth="24"
++    android:viewportHeight="24">
++    <path
++        android:pathData="M2.5,16 L6.5,5 L10.5,16 M4,12.2 L9,12.2"
++        android:strokeAlpha="1"
++        android:strokeColor="#FFFFFFFF"
++        android:strokeWidth="2"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round" />
++    <path
++        android:pathData="M14.5,5 L17.7,5 A2.6,2.6 0 0 1 17.7,10.2 L14.5,10.2 M17.7,10.2 L18.1,10.2 A2.9,2.9 0 0 1 18.1,16 L14.5,16 L14.5,5"
++        android:strokeAlpha="1"
++        android:strokeColor="#FFFFFFFF"
++        android:strokeWidth="2"
++        android:strokeLineCap="round"
++        android:strokeLineJoin="round" />
++    <path
++        android:pathData="M2.5,20.5 L21,20.5"
++        android:strokeColor="#FFFFFFFF"
++        android:strokeWidth="2"
++        android:strokeLineCap="round" />
++</vector>
