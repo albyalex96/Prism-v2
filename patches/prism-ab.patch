@@ -1,3 +1,28 @@
+diff --git a/app/src/main/java/com/prism/music/MainActivity.kt b/app/src/main/java/com/prism/music/MainActivity.kt
+index 22e6c156a68ace714d0a7e3069481d2abe7a5e3e..92cecd83f0106a59879b8e6ced8468b04840ecc9 100644
+--- a/app/src/main/java/com/prism/music/MainActivity.kt
++++ b/app/src/main/java/com/prism/music/MainActivity.kt
+@@ -668,6 +668,7 @@ private fun PrismRoot(deepLink: MutableStateFlow<Uri?>) {
+             c.handoff.events.collect { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+         }
+         com.prism.music.ui.components.HandoffDialogs()
++        com.prism.music.ui.components.MuteDialog()
+         // A party by link: the sheets that make one and answer one, and the one Prism was at when it was closed.
+         LaunchedEffect(Unit) { c.together.resumeParty() }
+         com.prism.music.ui.screens.PartyLinkSheets { leavePlayers(); navigator.go(Routes.TOGETHER) }
+diff --git a/app/src/main/java/com/prism/music/data/prefs/Settings.kt b/app/src/main/java/com/prism/music/data/prefs/Settings.kt
+index 9ec5232ea15792a2df16b5540fdba7d8f0088f83..e37a86dc6772352d983aa2dae0f14c46a96015d8 100644
+--- a/app/src/main/java/com/prism/music/data/prefs/Settings.kt
++++ b/app/src/main/java/com/prism/music/data/prefs/Settings.kt
+@@ -337,7 +337,7 @@ data class BehaviorPrefs(
+     /** Phones stay upright (#190); tablets keep their own layouts. */
+     val lockPortrait: Boolean = false,
+     /** Turning the phone's media volume all the way down pauses, turning it up again plays on (#157). */
+-    val pauseOnMute: Boolean = false,
++    val pauseOnMute: Boolean = true,
+     /** When a video goes picture-in-picture (#167). */
+     val pip: PipMode = PipMode.AUTO,
+     /** Swipe up on the player's lower half for the queue (or lyrics), down to close them (#200, #197). */
 diff --git a/app/src/main/java/com/prism/music/playback/AbLoop.kt b/app/src/main/java/com/prism/music/playback/AbLoop.kt
 new file mode 100644
 index 0000000000000000000000000000000000000000..0fd8b12edac781b9d6d22d923ff6b8c173e5fa0e
@@ -263,6 +288,175 @@ index 0194888826cf60345ff280f0fd0677b95c46fd25..c1494eb3cf102a960a36b27ce4638b44
  
      /** One step; returns how long to wait before the next. */
      private fun tick(): Long {
+diff --git a/app/src/main/java/com/prism/music/playback/MuteNotice.kt b/app/src/main/java/com/prism/music/playback/MuteNotice.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..9439fd543db8b50dfd1a555001d13a88ce8683d9
+--- /dev/null
++++ b/app/src/main/java/com/prism/music/playback/MuteNotice.kt
+@@ -0,0 +1,79 @@
++package com.prism.music.playback
++
++import android.app.ActivityManager
++import android.content.Context
++import android.media.AudioManager
++import android.widget.Toast
++import androidx.core.app.NotificationChannelCompat
++import androidx.core.app.NotificationCompat
++import androidx.core.app.NotificationManagerCompat
++import com.prism.music.R
++import com.prism.music.data.Notifications
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++
++/**
++ * "Turn the volume up first" ([MuteWatch]): Play was pressed with the phone's media volume at 0. A dialog while Prism is
++ * on screen ([com.prism.music.ui.components.MuteDialog]); from the control center, a headset or a widget, a notification
++ * that pops up and a short message over whatever is open. All of it goes once the volume is up.
++ */
++object MuteNotice {
++    private const val CHANNEL = "volume_zero"
++    private const val ID = 7_310
++    private const val SHOWN_MS = 10_000L
++
++    private val _asking = MutableStateFlow(0)
++    /** Counts the times it was asked while the dialog should show; 0 when it shouldn't. */
++    val asking: StateFlow<Int> = _asking
++
++    val title get() = abSay("The volume is at zero", "Il volume è a zero")
++    val text get() = abSay("Turn the volume up first: the music starts by itself.", "Alza prima il volume: la musica parte da sola.")
++    /** Added to the setting's own explanation. */
++    val settingInfo get() = abSay("Pressing Play at zero tells you to turn the volume up first.", "Se premi play a volume zero, un avviso ti dice di alzarlo prima.")
++
++    fun show(context: Context) {
++        if (onScreen()) { _asking.value++; return }
++        toast(context)
++        runCatching { notify(context) }
++    }
++
++    fun toast(context: Context) { runCatching { Toast.makeText(context, "$title. $text", Toast.LENGTH_LONG).show() } }
++
++    fun dismiss() { _asking.value = 0 }
++
++    /** The volume is up (or the setting off): nothing left to say. */
++    fun hide(context: Context) {
++        dismiss()
++        runCatching { NotificationManagerCompat.from(context).cancel(ID) }
++    }
++
++    /** The dialog's button: to about a third, with the phone's own volume bar shown. */
++    fun turnUp(context: Context) {
++        val audio = context.getSystemService(AudioManager::class.java) ?: return
++        val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
++        runCatching { audio.setStreamVolume(AudioManager.STREAM_MUSIC, (max * 3 / 10).coerceAtLeast(1), AudioManager.FLAG_SHOW_UI) }
++    }
++
++    private fun onScreen(): Boolean {
++        val info = ActivityManager.RunningAppProcessInfo()
++        ActivityManager.getMyMemoryState(info)
++        return info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
++    }
++
++    @android.annotation.SuppressLint("MissingPermission")
++    private fun notify(context: Context) {
++        val manager = NotificationManagerCompat.from(context)
++        if (!manager.areNotificationsEnabled()) return
++        manager.createNotificationChannel(
++            NotificationChannelCompat.Builder(CHANNEL, NotificationManagerCompat.IMPORTANCE_HIGH)
++                .setName(abSay("Volume at zero", "Volume a zero")).setSound(null, null).build(),
++        )
++        manager.notify(
++            ID,
++            NotificationCompat.Builder(context, CHANNEL).setSmallIcon(R.drawable.ic_notification)
++                .setContentTitle(title).setContentText(text).setContentIntent(Notifications.openIntent(context, null, ID)).setAutoCancel(true)
++                .setPriority(NotificationCompat.PRIORITY_HIGH).setCategory(NotificationCompat.CATEGORY_STATUS)
++                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC).setTimeoutAfter(SHOWN_MS).build(),
++        )
++    }
++}
+diff --git a/app/src/main/java/com/prism/music/playback/MuteWatch.kt b/app/src/main/java/com/prism/music/playback/MuteWatch.kt
+index 9c17feb4bb94ce8c79be44d5a42920d5e74629fb..ea274c049f4db976f9c22debc4e39bfecee4775f 100644
+--- a/app/src/main/java/com/prism/music/playback/MuteWatch.kt
++++ b/app/src/main/java/com/prism/music/playback/MuteWatch.kt
+@@ -18,6 +18,8 @@ class MuteWatch(
+     private val player: Player,
+     /** The music plays on a speaker or TV: this phone's volume doesn't mute it. */
+     private val casting: () -> Boolean = { false },
++    /** Playing along with someone else's session: its play isn't a press here, and isn't held back. */
++    private val following: () -> Boolean = { false },
+     private val on: () -> Boolean,
+ ) {
+     private val audio = context.getSystemService(AudioManager::class.java)
+@@ -25,6 +27,27 @@ class MuteWatch(
+     private var last = -1
+     private var registered = false
+ 
++    /**
++     * Play pressed (anywhere: the app, the control center, a headset) with the volume at 0: paused again, and the
++     * listener told to turn it up ([MuteNotice]); that then plays on, as after a mute. A moment later, not at once: a
++     * play from outside must be seen to start first, or Android ends the app for not playing. Nothing is heard anyway.
++     */
++    private val plays = object : Player.Listener {
++        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
++            handler.removeCallbacks(holdBack)
++            if (playWhenReady && on() && volume() == 0) handler.postDelayed(holdBack, HOLD_BACK_MS)
++        }
++    }
++    private val handler = Handler(Looper.getMainLooper())
++    private val holdBack = Runnable {
++        if (!registered || !on() || volume() != 0 || !player.playWhenReady || casting() || following()) return@Runnable
++        last = 0
++        pausedByMute = true
++        player.pause()
++        MuteNotice.show(context)
++        AudioDiagnostics.log("state", "paused: play was pressed with the phone's media volume at 0")
++    }
++
+     private val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+         override fun onChange(selfChange: Boolean) = check()
+     }
+@@ -36,15 +59,24 @@ class MuteWatch(
+         registered = want
+         if (want) {
+             last = volume()
++            player.addListener(plays)
+             runCatching { context.contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, observer) }
+         } else {
+             runCatching { context.contentResolver.unregisterContentObserver(observer) }
++            player.removeListener(plays)
++            handler.removeCallbacks(holdBack)
+             pausedByMute = false
++            MuteNotice.hide(context)
+         }
+     }
+ 
+     fun release() {
+-        if (registered) runCatching { context.contentResolver.unregisterContentObserver(observer) }
++        if (registered) {
++            runCatching { context.contentResolver.unregisterContentObserver(observer) }
++            player.removeListener(plays)
++        }
++        handler.removeCallbacks(holdBack)
++        MuteNotice.hide(context)
+         registered = false
+     }
+ 
+@@ -56,6 +88,7 @@ class MuteWatch(
+         if (now == last || now < 0) return
+         val was = last
+         last = now
++        if (now > 0) MuteNotice.hide(context)
+         when {
+             now == 0 && was > 0 && player.playWhenReady && !casting() -> {
+                 pausedByMute = true
+@@ -73,4 +106,8 @@ class MuteWatch(
+             now > 0 -> pausedByMute = false
+         }
+     }
++
++    private companion object {
++        const val HOLD_BACK_MS = 300L
++    }
+ }
 diff --git a/app/src/main/java/com/prism/music/playback/NotificationButtons.kt b/app/src/main/java/com/prism/music/playback/NotificationButtons.kt
 new file mode 100644
 index 0000000000000000000000000000000000000000..3ab550e99db3da1dfded42949407a69b2efa2a95
@@ -322,9 +516,18 @@ index 0000000000000000000000000000000000000000..3ab550e99db3da1dfded42949407a69b
 +    }
 +}
 diff --git a/app/src/main/java/com/prism/music/playback/PlaybackService.kt b/app/src/main/java/com/prism/music/playback/PlaybackService.kt
-index 98cca8d8a2a390c7fd7b46109717853103eae4ec..1b6a51843fb9239678dd8bc9d53e5203d1b6115a 100644
+index 98cca8d8a2a390c7fd7b46109717853103eae4ec..aba330b5e6bf711f4dd8f3087cdd46035b65a145 100644
 --- a/app/src/main/java/com/prism/music/playback/PlaybackService.kt
 +++ b/app/src/main/java/com/prism/music/playback/PlaybackService.kt
+@@ -201,7 +201,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
+     /** Told of each stream looked up; a field, so this service takes back only its own ([onDestroy]). */
+     private val streamResolved: (String) -> Unit = { id -> scope.launch { applyStreamStats(id) } }
+     /** "Pause when muted" (#157). */
+-    private val muteWatch by lazy { MuteWatch(this, player, casting = { c.cast.casting }) { c.settings.current.behavior.pauseOnMute } }
++    private val muteWatch by lazy { MuteWatch(this, player, casting = { c.cast.casting }, following = { c.queue.followingHost }) { c.settings.current.behavior.pauseOnMute } }
+     /** "Pause when face down" (1.8.5): made only while the setting is on ([faceDownSetting]); null otherwise. */
+     private var faceDown: FaceDown? = null
+     /** "Pause for navigation voice" (1.8.9.5, I41 #627): made only while it holds focus ([focusRoute]); null otherwise. */
 @@ -231,7 +231,7 @@ open class PlaybackService : MediaLibraryService(), Player.Listener {
      // 1.7.4: buttons the listener can put beside play (Settings → Player → Buttons → Notification and car).
      private val back10Command = SessionCommand("prism.BACK_10", Bundle.EMPTY)
@@ -501,6 +704,46 @@ index 0000000000000000000000000000000000000000..b834b7fd55a2c5db3812e78ace86e80e
 +    fun setButtons(session: MediaSession, buttons: List<CommandButton>, ownSkips: Boolean) {
 +        if (here && !ownSkips) session.setCustomLayout(buttons) else session.setMediaButtonPreferences(buttons)
 +    }
++}
+diff --git a/app/src/main/java/com/prism/music/ui/components/MuteDialog.kt b/app/src/main/java/com/prism/music/ui/components/MuteDialog.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..8af5a62f86e130cbb6064a17e9b82316123edf75
+--- /dev/null
++++ b/app/src/main/java/com/prism/music/ui/components/MuteDialog.kt
+@@ -0,0 +1,34 @@
++package com.prism.music.ui.components
++
++import androidx.compose.material3.AlertDialog
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.collectAsState
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.remember
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.platform.LocalWindowInfo
++import com.prism.music.R
++import com.prism.music.playback.MuteNotice
++import com.prism.music.playback.abSay
++import com.prism.music.tr
++
++/** Play was pressed with the phone's volume at 0 ([MuteNotice]): turn it up first. Goes by itself once it's up. */
++@Composable
++fun MuteDialog() {
++    val asking by MuteNotice.asking.collectAsState()
++    if (asking == 0) return
++    val context = LocalContext.current
++    // Pressed in the control center, pulled down over Prism: the dialog lies under it, so it's said over it as well.
++    val window = LocalWindowInfo.current
++    val covered = remember(asking) { !window.isWindowFocused }
++    LaunchedEffect(asking) { if (covered) MuteNotice.toast(context) }
++    AlertDialog(
++        onDismissRequest = { MuteNotice.dismiss() },
++        title = { Text(MuteNotice.title) },
++        text = { Text(MuteNotice.text) },
++        confirmButton = { PrismTextButton(onClick = { MuteNotice.turnUp(context) }) { Text(abSay("Turn it up", "Alza il volume")) } },
++        dismissButton = { PrismTextButton(onClick = { MuteNotice.dismiss() }) { Text(tr(R.string.close)) } },
++    )
 +}
 diff --git a/app/src/main/java/com/prism/music/ui/player/AbLoopControls.kt b/app/src/main/java/com/prism/music/ui/player/AbLoopControls.kt
 new file mode 100644
@@ -847,6 +1090,19 @@ index c8e5f28867e6e921c29a02ba40740fd8cb7973c0..862e4c1071056673fe45919fd8c63c2e
              }
          }
      }
+diff --git a/app/src/main/java/com/prism/music/ui/screens/settings/PlaybackPage.kt b/app/src/main/java/com/prism/music/ui/screens/settings/PlaybackPage.kt
+index 76c7e6c559db846bded99eb52a0e156b0e541152..3bc06204097b2abb38d432b4547380f0906323b3 100644
+--- a/app/src/main/java/com/prism/music/ui/screens/settings/PlaybackPage.kt
++++ b/app/src/main/java/com/prism/music/ui/screens/settings/PlaybackPage.kt
+@@ -260,7 +260,7 @@ fun PlaybackPage(bottomPadding: Dp, find: String? = null, showBack: Boolean = tr
+                 info = tr(R.string.the_music_fades_out_over_the), changed = sleepFadeChanged,
+             ) { prefs.setSleepFade(it.roundToInt()) }
+             SwitchRow(tr(R.string.stop_when_swiped_away), s.stopOnSwipeAway, info = tr(R.string.swiping_prism_out_of_recent_apps), changed = stopOnSwipeChanged) { prefs.setStopOnSwipeAway(it) }
+-            SwitchRow(tr(R.string.pause_when_muted), s.behavior.pauseOnMute, info = tr(R.string.only_the_phone_s_media_volume), changed = pauseOnMuteChanged) { prefs.setPauseOnMute(it) }
++            SwitchRow(tr(R.string.pause_when_muted), s.behavior.pauseOnMute, info = tr(R.string.only_the_phone_s_media_volume) + " " + com.prism.music.playback.MuteNotice.settingInfo, changed = pauseOnMuteChanged) { prefs.setPauseOnMute(it) }
+             // I41 (1.8.9.5, #627): pause instead of lowering volume when navigation speaks (playback/PauseOnDuckFocus.kt).
+             SwitchRow(tr(R.string.playback_pause_on_duck), s.behavior.pauseOnDuck, info = tr(R.string.playback_pause_on_duck_info), changed = pauseOnDuckChanged) { prefs.setPauseOnDuck(it) }
+         }
 diff --git a/app/src/main/res/drawable/ic_ab_loop_a.xml b/app/src/main/res/drawable/ic_ab_loop_a.xml
 new file mode 100644
 index 0000000000000000000000000000000000000000..c1bdb8b427c11e1602018f0f5b13714ef6cd6d22
